@@ -1,15 +1,53 @@
-import axiosInstance from "@/api/pistonApi"
 import { Language, RunContext as RunContextType } from "@/types/run"
+import axios from "axios"
 import langMap from "lang-map"
 import {
     ReactNode,
     createContext,
     useContext,
     useEffect,
+    useRef,
     useState,
 } from "react"
 import toast from "react-hot-toast"
 import { useFileSystem } from "./FileContext"
+
+// Code execution runs on the public Judge0 CE instance.
+// The public Piston API became whitelist-only on 15 Feb 2026.
+const judge0 = axios.create({
+    baseURL: "https://ce.judge0.com",
+    headers: { "Content-Type": "application/json" },
+})
+
+interface Judge0Language {
+    id: number
+    name: string
+}
+
+// Extra file extensions for languages whose names differ from the extension
+const EXTRA_ALIASES: Record<string, string[]> = {
+    javascript: ["js", "mjs", "cjs", "node"],
+    typescript: ["ts"],
+    python: ["py", "python3"],
+    "c++": ["cpp", "cc", "cxx", "hpp"],
+    c: ["c", "h"],
+    "c#": ["cs", "csharp"],
+    java: ["java"],
+    go: ["go"],
+    rust: ["rs"],
+    ruby: ["rb"],
+    kotlin: ["kt"],
+    php: ["php"],
+    bash: ["sh"],
+    swift: ["swift"],
+    sql: ["sql"],
+}
+
+const SKIP = ["executable", "multi-file program", "plain text"]
+
+const encode = (text: string) => btoa(unescape(encodeURIComponent(text)))
+const decode = (text?: string | null) =>
+    text ? decodeURIComponent(escape(atob(text))) : ""
 
 const RunCodeContext = createContext<RunContextType | null>(null)
 
@@ -34,12 +72,45 @@ const RunCodeContextProvider = ({ children }: { children: ReactNode }) => {
         version: "",
         aliases: [],
     })
+    // Maps "language|version" to the Judge0 language id
+    const languageIds = useRef<Map<string, number>>(new Map())
 
     useEffect(() => {
         const fetchSupportedLanguages = async () => {
             try {
-                const languages = await axiosInstance.get("/runtimes")
-                setSupportedLanguages(languages.data)
+                const { data } = await judge0.get<Judge0Language[]>("/languages")
+                // Keep the newest version of each language (highest id)
+                const newest = new Map<string, Language & { id: number }>()
+                for (const lang of data) {
+                    const match = lang.name.match(/^(.+?)\s*\((.+)\)$/)
+                    const language = (match ? match[1] : lang.name)
+                        .trim()
+                        .toLowerCase()
+                    const version = match ? match[2] : ""
+                    if (SKIP.includes(language)) continue
+                    const current = newest.get(language)
+                    if (!current || lang.id > current.id) {
+                        newest.set(language, {
+                            id: lang.id,
+                            language,
+                            version,
+                            aliases: EXTRA_ALIASES[language] || [],
+                        })
+                    }
+                }
+                const languages = [...newest.values()].sort((a, b) =>
+                    a.language.localeCompare(b.language),
+                )
+                languageIds.current = new Map(
+                    languages.map((l) => [`${l.language}|${l.version}`, l.id]),
+                )
+                setSupportedLanguages(
+                    languages.map(({ language, version, aliases }) => ({
+                        language,
+                        version,
+                        aliases,
+                    })),
+                )
             } catch (error: any) {
                 toast.error("Failed to fetch supported languages")
                 if (error?.response?.data) console.error(error?.response?.data)
@@ -56,18 +127,20 @@ const RunCodeContextProvider = ({ children }: { children: ReactNode }) => {
         const extension = activeFile.name.split(".").pop()
         if (extension) {
             const languageName = langMap.languages(extension)
-            const language = supportedLanguages.find(
-                (lang) =>
-                    lang.aliases.includes(extension) ||
+            const language =
+                supportedLanguages.find((lang) =>
+                    lang.aliases.includes(extension),
+                ) ||
+                supportedLanguages.find((lang) =>
                     languageName.includes(lang.language.toLowerCase()),
-            )
+                )
             if (language) setSelectedLanguage(language)
         } else setSelectedLanguage({ language: "", version: "", aliases: [] })
     }, [activeFile?.name, supportedLanguages])
 
     const runCode = async () => {
         try {
-            if (!selectedLanguage) {
+            if (!selectedLanguage?.language) {
                 return toast.error("Please select a language to run the code")
             } else if (!activeFile) {
                 return toast.error("Please open a file to run the code")
@@ -77,23 +150,29 @@ const RunCodeContextProvider = ({ children }: { children: ReactNode }) => {
 
             setIsRunning(true)
             const { language, version } = selectedLanguage
+            const languageId = languageIds.current.get(`${language}|${version}`)
+            if (!languageId) throw new Error(`Unsupported language: ${language}`)
 
-            const response = await axiosInstance.post("/execute", {
-                language,
-                version,
-                files: [{ name: activeFile.name, content: activeFile.content }],
-                stdin: input,
-            })
-            if (response.data.run.stderr) {
-                setOutput(response.data.run.stderr)
-            } else {
-                setOutput(response.data.run.stdout)
-            }
+            const { data } = await judge0.post(
+                "/submissions?base64_encoded=true&wait=true",
+                {
+                    language_id: languageId,
+                    source_code: encode(activeFile.content || ""),
+                    stdin: encode(input),
+                },
+            )
+            const result =
+                decode(data.compile_output) ||
+                decode(data.stderr) ||
+                decode(data.stdout) ||
+                decode(data.message) ||
+                data.status?.description ||
+                ""
+            setOutput(result)
             setIsRunning(false)
             toast.dismiss()
         } catch (error: any) {
-            console.error(error.response.data)
-            console.error(error.response.data.error)
+            console.error(error?.response?.data || error)
             setIsRunning(false)
             toast.dismiss()
             toast.error("Failed to run the code")
